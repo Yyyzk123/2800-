@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import JSZip from 'jszip';
-import { Upload, Play, Settings, CheckCircle, AlertTriangle, UserX, FileImage, Download, BrainCircuit, X, ImagePlus, ChevronRight } from 'lucide-react';
+import { Upload, Play, Settings, CheckCircle, AlertTriangle, UserX, FileImage, Download, BrainCircuit, X, ImagePlus, ChevronRight, Loader } from 'lucide-react';
 import { GoogleGenAI } from "@google/genai";
 
 // Local imports
@@ -23,6 +23,7 @@ const App: React.FC = () => {
   });
 
   const [analyzingId, setAnalyzingId] = useState<string | null>(null);
+  const [isZipping, setIsZipping] = useState(false);
 
   // Initialize MediaPipe on load
   useEffect(() => {
@@ -232,37 +233,131 @@ const App: React.FC = () => {
      }
   };
 
-  const downloadZip = async () => {
-    const zip = new JSZip();
-
-    // Folders
-    const uncertainFolder = zip.folder("_Uncertain_Needs_Review");
-    const noPersonFolder = zip.folder("_No_Person_Detected");
-    
-    // Create folders for each reference
-    const categoryFolders: Record<string, JSZip> = {};
-    state.references.forEach(ref => {
-      const f = zip.folder(ref.name);
-      if (f) categoryFolders[ref.id] = f;
-    });
-
-    // Add files
-    for (const img of state.dataset) {
-      if (img.status === 'no_person') {
-        noPersonFolder?.file(img.file.name, img.file);
-      } else if (img.status === 'uncertain') {
-        uncertainFolder?.file(img.file.name, img.file);
-      } else if (img.status === 'classified' && img.assignedCategory) {
-        categoryFolders[img.assignedCategory]?.file(img.file.name, img.file);
-      }
+  const analyzeAllUncertainWithGemini = async () => {
+    const uncertainImages = state.dataset.filter(img => img.status === 'uncertain' && !img.geminiAnalysis);
+    if (uncertainImages.length === 0) {
+      alert("No new uncertain images to analyze.");
+      return;
     }
 
-    const content = await zip.generateAsync({ type: "blob" });
-    const url = URL.createObjectURL(content);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "classified_assembly_images.zip";
-    link.click();
+    if (!process.env.API_KEY) {
+       alert("API Key not found in environment. Cannot use Gemini.");
+       return;
+    }
+
+    if (!confirm(`This will analyze ${uncertainImages.length} images with Gemini. This may use a significant amount of your API quota. Continue?`)) {
+      return;
+    }
+    
+    for (const image of uncertainImages) {
+        await analyzeWithGemini(image);
+    }
+    
+    alert("Analysis of all uncertain images is complete.");
+  };
+
+  const downloadZip = async () => {
+    if (isZipping) return;
+    setIsZipping(true);
+    console.log("Starting ZIP generation...");
+    
+    try {
+      const zip = new JSZip();
+      // Folders
+      const uncertainFolder = zip.folder("_Uncertain_Needs_Review");
+      const noPersonFolder = zip.folder("_No_Person_Detected");
+      
+      // Create folders for each reference
+      const categoryFolders: Record<string, JSZip | null> = {};
+      state.references.forEach(ref => {
+        categoryFolders[ref.id] = zip.folder(ref.name);
+      });
+
+      // Add files
+      for (const img of state.dataset) {
+        let folder;
+        if (img.status === 'no_person') {
+          folder = noPersonFolder;
+        } else if (img.status === 'uncertain') {
+          folder = uncertainFolder;
+        } else if (img.status === 'classified' && img.assignedCategory) {
+          folder = categoryFolders[img.assignedCategory];
+        }
+        
+        if(folder) {
+          folder.file(img.file.name, img.file);
+        }
+      }
+
+      console.log("Generating ZIP blob...");
+      const content = await zip.generateAsync({ type: "blob" });
+      console.log("Blob generated. Creating download link.");
+
+      const url = URL.createObjectURL(content);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "classified_assembly_images.zip";
+      
+      // Append to body, click, and remove for reliable download
+      document.body.appendChild(link);
+      link.click();
+      
+      // Fix: Add delay before cleanup to prevent race condition
+      setTimeout(() => {
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
+        console.log("Download cleanup complete.");
+      }, 2000);
+
+    } catch (error) {
+      console.error("Failed to generate or download ZIP file:", error);
+      alert("An error occurred while creating the ZIP file. Please check the console for details.");
+    } finally {
+      setIsZipping(false);
+    }
+  };
+    
+  const downloadSelectiveZip = async (zipName: string, images: ImageFile[]) => {
+    if (images.length === 0) {
+      alert(`No images to download for "${zipName}".`);
+      return;
+    }
+    if (isZipping) return;
+    setIsZipping(true);
+    
+    console.log(`Starting ZIP generation for: ${zipName}`);
+    
+    try {
+      const zip = new JSZip();
+      // Add files to the root of the zip
+      for (const img of images) {
+        zip.file(img.file.name, img.file);
+      }
+
+      const content = await zip.generateAsync({ type: "blob" });
+      const url = URL.createObjectURL(content);
+      const link = document.createElement("a");
+      link.href = url;
+      
+      // Sanitize filename
+      const safeFilename = zipName.replace(/[^a-z0-9]/gi, '_').toLowerCase();
+      link.download = `${safeFilename}.zip`;
+      
+      document.body.appendChild(link);
+      link.click();
+      
+      // Fix: Add delay before cleanup
+      setTimeout(() => {
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
+      }, 2000);
+
+    } catch (error) {
+      console.error(`Failed to generate or download ZIP file for ${zipName}:`, error);
+      alert(`An error occurred while creating the ZIP file for ${zipName}. Please check the console for details.`);
+    } finally {
+      setIsZipping(false);
+    }
   };
 
   // --- Render Components ---
@@ -441,20 +536,39 @@ const App: React.FC = () => {
             >
               Restart
             </button>
+            <button
+              onClick={analyzeAllUncertainWithGemini}
+              className="bg-purple-600 hover:bg-purple-500 px-4 py-2 rounded flex items-center gap-2 text-sm font-medium"
+              title="Use Gemini to analyze all images in the 'Uncertain' category"
+              disabled={state.dataset.filter(img => img.status === 'uncertain').length === 0}
+            >
+              <BrainCircuit size={16} /> Analyze All Uncertain
+            </button>
             <button 
               onClick={downloadZip}
-              className="bg-blue-600 hover:bg-blue-500 px-4 py-2 rounded flex items-center gap-2 text-sm font-medium shadow-lg"
+              disabled={isZipping}
+              className="bg-blue-600 hover:bg-blue-500 disabled:bg-slate-600 disabled:cursor-not-allowed px-4 py-2 rounded flex items-center gap-2 text-sm font-medium shadow-lg transition-colors"
             >
-              <Download size={16} /> Download ZIP
+              {isZipping ? <Loader size={16} className="animate-spin" /> : <Download size={16} />}
+              {isZipping ? "Compressing..." : "Download All as ZIP"}
             </button>
           </div>
         </div>
 
         {/* Uncertainty Queue */}
         <section className="bg-slate-800/50 border border-yellow-700/30 rounded-lg p-6">
-          <div className="flex items-center gap-2 mb-4 text-yellow-500">
-            <AlertTriangle />
-            <h3 className="text-lg font-semibold">_Uncertain_Needs_Review ({grouped.uncertain.length})</h3>
+           <div className="flex justify-between items-center mb-4">
+            <div className="flex items-center gap-2 text-yellow-500">
+              <AlertTriangle />
+              <h3 className="text-lg font-semibold">_Uncertain_Needs_Review ({grouped.uncertain.length})</h3>
+            </div>
+            <button
+              onClick={() => downloadSelectiveZip('_Uncertain_Needs_Review', grouped.uncertain)}
+              disabled={grouped.uncertain.length === 0 || isZipping}
+              className="bg-yellow-700 hover:bg-yellow-600 disabled:bg-slate-600 disabled:cursor-not-allowed px-3 py-1 rounded flex items-center gap-2 text-xs font-medium text-yellow-100"
+            >
+              {isZipping ? <Loader size={14} className="animate-spin" /> : <Download size={14} />} Download
+            </button>
           </div>
           <p className="text-sm text-slate-400 mb-4">
             These images exceeded the Max Distance Threshold ({state.config.maxDistanceThreshold}). They might be transition frames or outliers.
@@ -491,36 +605,58 @@ const App: React.FC = () => {
 
         {/* Categories */}
         <div className="grid grid-cols-1 gap-6">
-          {state.references.map(ref => (
-            <section key={ref.id} className="bg-slate-800 rounded-lg p-6 border border-slate-700">
-              <div className="flex items-center gap-2 mb-4 text-green-400">
-                <CheckCircle size={20} />
-                <h3 className="text-lg font-semibold">{ref.name} ({grouped[ref.id].length})</h3>
-              </div>
-              <div className="grid grid-cols-3 md:grid-cols-6 lg:grid-cols-8 gap-2">
-                {grouped[ref.id].slice(0, 8).map(img => (
-                   <div key={img.id} className="relative group">
-                     <img src={img.previewUrl} className="w-full h-24 object-cover rounded border border-slate-600" />
-                     <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center text-[10px] text-white rounded transition-opacity pointer-events-none">
-                       D: {img.distance?.toFixed(3)}
-                     </div>
-                   </div>
-                ))}
-                 {grouped[ref.id].length > 8 && (
-                  <div className="flex items-center justify-center text-slate-500 text-xs bg-slate-900 rounded h-24">
-                    +{grouped[ref.id].length - 8}
+          {state.references.map(ref => {
+              const categoryImages = grouped[ref.id] || [];
+              return (
+                <section key={ref.id} className="bg-slate-800 rounded-lg p-6 border border-slate-700">
+                   <div className="flex justify-between items-center mb-4">
+                    <div className="flex items-center gap-2 text-green-400">
+                      <CheckCircle size={20} />
+                      <h3 className="text-lg font-semibold">{ref.name} ({categoryImages.length})</h3>
+                    </div>
+                    <button
+                      onClick={() => downloadSelectiveZip(ref.name, categoryImages)}
+                      disabled={categoryImages.length === 0 || isZipping}
+                      className="bg-blue-700 hover:bg-blue-600 disabled:bg-slate-600 disabled:cursor-not-allowed px-3 py-1 rounded flex items-center gap-2 text-xs font-medium"
+                    >
+                      {isZipping ? <Loader size={14} className="animate-spin" /> : <Download size={14} />} Download
+                    </button>
                   </div>
-                )}
-              </div>
-            </section>
-          ))}
+                  <div className="grid grid-cols-3 md:grid-cols-6 lg:grid-cols-8 gap-2">
+                    {categoryImages.slice(0, 8).map(img => (
+                       <div key={img.id} className="relative group">
+                         <img src={img.previewUrl} className="w-full h-24 object-cover rounded border border-slate-600" />
+                         <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center text-[10px] text-white rounded transition-opacity pointer-events-none">
+                           D: {img.distance?.toFixed(3)}
+                         </div>
+                       </div>
+                    ))}
+                     {categoryImages.length > 8 && (
+                      <div className="flex items-center justify-center text-slate-500 text-xs bg-slate-900 rounded h-24">
+                        +{categoryImages.length - 8}
+                      </div>
+                    )}
+                     {categoryImages.length === 0 && <span className="text-slate-500 text-sm italic col-span-full">No images classified in this category.</span>}
+                  </div>
+                </section>
+              )
+          })}
         </div>
 
         {/* No Person */}
         <section className="bg-slate-800/30 border border-slate-700 rounded-lg p-6 opacity-60">
-          <div className="flex items-center gap-2 mb-4 text-slate-400">
-            <UserX size={20} />
-            <h3 className="text-lg font-semibold">_No_Person_Detected ({grouped.no_person.length})</h3>
+           <div className="flex justify-between items-center mb-4">
+            <div className="flex items-center gap-2 text-slate-400">
+              <UserX size={20} />
+              <h3 className="text-lg font-semibold">_No_Person_Detected ({grouped.no_person.length})</h3>
+            </div>
+            <button
+              onClick={() => downloadSelectiveZip('_No_Person_Detected', grouped.no_person)}
+              disabled={grouped.no_person.length === 0 || isZipping}
+              className="bg-slate-600 hover:bg-slate-500 disabled:bg-slate-700 disabled:cursor-not-allowed px-3 py-1 rounded flex items-center gap-2 text-xs font-medium text-slate-200"
+            >
+              {isZipping ? <Loader size={14} className="animate-spin" /> : <Download size={14} />} Download
+            </button>
           </div>
            <div className="grid grid-cols-4 md:grid-cols-8 gap-2">
             {grouped.no_person.slice(0, 8).map(img => (
@@ -531,6 +667,7 @@ const App: React.FC = () => {
                 +{grouped.no_person.length - 8}
               </div>
             )}
+             {grouped.no_person.length === 0 && <span className="text-slate-500 text-sm italic col-span-full">No images were moved here.</span>}
           </div>
         </section>
       </div>
